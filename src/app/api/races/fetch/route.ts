@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
+import { analyzeRace, type RaceEntry, type StoredRace } from "@/lib/race-analysis";
 import { buildRaceUrls, parseRacePages, validateRaceFetchInput } from "@/lib/race-fetch";
+import { saveRace } from "@/lib/race-store";
 
 export const runtime = "nodejs";
 
@@ -11,6 +13,9 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "invalid JSON body" }, { status: 400 });
   }
 
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return NextResponse.json({ error: "request body must be an object" }, { status: 400 });
+  }
   const input = body as { date?: string; venue?: string; race?: number };
   const validation = validateRaceFetchInput({
     date: input.date ?? "",
@@ -60,8 +65,26 @@ export async function POST(request: NextRequest) {
   const data = parseRacePages(raceInput, baseUrl, pageResults);
   data.pages = statuses.sort((a, b) => rolesIndex(a.role) - rolesIndex(b.role));
   const okCount = statuses.filter((status) => status.status === "ok").length;
+  let baseline = null;
+  let analysisError: string | undefined;
+  try {
+    baseline = analyzeRace(data.entries as RaceEntry[]);
+  } catch (error) {
+    analysisError = error instanceof Error ? error.message : "Race analysis failed";
+  }
+  const stored: StoredRace = {
+    data,
+    baseline,
+    sumTheory: null,
+    oddsAnalysis: null,
+    analysisError,
+    updatedAt: new Date().toISOString(),
+  };
+  await saveRace(stored);
   return NextResponse.json({
     data,
+    baseline,
+    analysisError,
     meta: {
       okPages: okCount,
       totalPages: statuses.length,

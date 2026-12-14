@@ -90,6 +90,60 @@ function findNearby(lines: string[], keys: string[]): Record<string, string | nu
   return result;
 }
 
+function metricKey(header: string): "sixMonthWinRate" | "venueWinRate" | "leaderBoatWinRate" | "gradeWinRate" | null {
+  const normalized = header.replace(/\s+/g, "");
+  if (/(6ヶ月|六ヶ月|全国)勝率/.test(normalized)) return "sixMonthWinRate";
+  if (/当地勝率/.test(normalized)) return "venueWinRate";
+  if (/(先頭艇別|先頭艇|1着艇別|1着艇)勝率/.test(normalized)) return "leaderBoatWinRate";
+  if (/(グレードレース|グレード|記念|G[123])勝率/.test(normalized)) return "gradeWinRate";
+  return null;
+}
+
+function parseTableEntries(html: string): Map<number, Record<string, string | number | null>> {
+  const parsed = new Map<number, Record<string, string | number | null>>();
+  if (!html) return parsed;
+  const $ = cheerio.load(html);
+  $("table").each((_, table) => {
+    const rows = $(table).find("tr").toArray().map((row) =>
+      $(row).find("th, td").toArray().map((cell) => $(cell).text().replace(/\s+/g, " ").trim()),
+    );
+    const headerIndex = rows.findIndex((row) => row.some((cell) => metricKey(cell) !== null));
+    if (headerIndex < 0) return;
+    const headers = rows[headerIndex];
+    for (const row of rows.slice(headerIndex + 1)) {
+      const courseCell = row.find((cell) => /^(?:[1-6]|[1-6]号艇|[1-6]枠)$/.test(cell));
+      const course = courseCell ? Number(courseCell.match(/[1-6]/)?.[0]) : null;
+      if (course === null || !Number.isInteger(course)) continue;
+      const entry = parsed.get(course) ?? { course };
+      row.forEach((value, index) => {
+        const key = metricKey(headers[index] ?? "");
+        if (!key || !value) return;
+        const match = value.match(/\d+(?:\.\d+)?/);
+        if (match) entry[key] = Number(match[0]);
+      });
+      parsed.set(course, entry);
+    }
+  });
+  return parsed;
+}
+
+function parseTrifectaOdds(html: string): Record<string, string> {
+  const parsed: Record<string, string> = {};
+  if (!html) return parsed;
+  const $ = cheerio.load(html);
+  $("table tr").each((_, row) => {
+    const cells = $(row).find("th, td").toArray().map((cell) => $(cell).text().replace(/\s+/g, " ").trim());
+    const joined = cells.join(" ");
+    const match = joined.match(/(?<!\d)([1-6])\s*[-ー－]\s*([1-6])\s*[-ー－]\s*([1-6])(?!\d)/);
+    if (!match) return;
+    const formation = `${match[1]}-${match[2]}-${match[3]}`;
+    const matchIndex = cells.findIndex((cell) => /[1-6]\s*[-ー－]\s*[1-6]\s*[-ー－]\s*[1-6]/.test(cell));
+    const possibleOdds = cells.slice(matchIndex + 1).find((cell) => /^\s*[\d,]+(?:\.\d+)?\s*(?:倍)?\s*$/.test(cell));
+    if (possibleOdds) parsed[formation] = possibleOdds.replace(/[,\s倍]/g, "");
+  });
+  return parsed;
+}
+
 export function parseRacePages(
   input: RaceFetchInput,
   baseUrl: string,
@@ -103,11 +157,21 @@ export function parseRacePages(
   const raceResult = pageResults.find((page) => page.role === "race-result")?.html ?? "";
 
   const detailLines = extractLines(detail);
+  const tableEntries = [
+    ...parseTableEntries(detail).entries(),
+    ...parseTableEntries(data).entries(),
+    ...parseTableEntries(pageResults.find((page) => page.role === "waku")?.html ?? "").entries(),
+  ];
+  const parsedMetrics = new Map<number, Record<string, string | number | null>>();
+  for (const [course, values] of tableEntries) {
+    parsedMetrics.set(course, { ...(parsedMetrics.get(course) ?? {}), ...values });
+  }
   const entries: Array<Record<string, string | number | null>> = [];
   for (let course = 1; course <= 6; course += 1) {
     const nameIndex = detailLines.findIndex((line, index) =>
       index > 0 && (line === String(course) || line.includes(`${course}号艇`) || line.includes(`${course}枠`)));
     entries.push({
+      ...(parsedMetrics.get(course) ?? {}),
       course,
       racerName: nameIndex >= 0 ? detailLines[nameIndex + 1]?.trim() || null : null,
     });
@@ -118,6 +182,7 @@ export function parseRacePages(
 
   const oddsLines = extractLines(odds);
   const oddsData = findNearby(oddsLines, ["単勝", "複勝", "2連単", "2連複", "3連単", "3連複"]);
+  Object.assign(oddsData, parseTrifectaOdds(odds));
 
   const resultHtml = raceResult || pageResults.find((page) => page.role === "result")?.html || "";
   const resultText = textFromHtml(resultHtml);
